@@ -1,0 +1,12 @@
+title: "Real S&P 500 Total Return"
+description: "The S&P 500's inflation-adjusted total return in USD, charted since 1871."
+
+# GitHub Pages runs Jekyll in safe mode: no plugins and no theme.
+# Files below are inputs only and must not be published.
+exclude:
+  - scripts
+  - README.md
+  - AGENTS.md
+  - Gemfile
+  - Gemfile.lock
+  - vendor
