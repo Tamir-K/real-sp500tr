@@ -30,4 +30,5 @@ inflation-adjusted total return since January 1871.
 ## Scope
 
 - One chart and a short note under it. No summary cards, no time-range presets.
-- Static page: no backend, no accounts, no server-side logic.
+- Static page: no backend, no accounts, no server-side logic. It reads one committed CSV and must be
+  served over HTTP (GitHub Pages or a local server); opening the file directly from disk is not supported.

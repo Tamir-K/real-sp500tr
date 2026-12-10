@@ -1,7 +1,8 @@
 (function () {
   "use strict";
 
-  var DATA = window.SP500TR_DATA || [];
+  var DATA = [];
+  var firstKey, lastKey, startLabel, lastLabel;
   var START_CASH = 10000;
   var MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 
@@ -17,18 +18,16 @@
   var fmtMoney = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
   var fmtMult = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
 
-  if (!DATA.length) {
-    wrap.innerHTML = '<p class="notes">Data failed to load. Run <code>python3 scripts/build_data.py</code> and reload.</p>';
-    return;
+  function parseCsv(text) {
+    var lines = text.replace(/\r/g, "").split("\n");
+    var rows = [];
+    for (var i = 1; i < lines.length; i++) {
+      if (!lines[i]) continue;
+      var c = lines[i].split(",");
+      rows.push([c[0], parseFloat(c[2]), parseFloat(c[1])]);
+    }
+    return rows;
   }
-
-  var firstKey = DATA[0][0], lastKey = DATA[DATA.length - 1][0];
-  var lastParts = dateParts(lastKey);
-  var lastLabel = MONTHS[lastParts.m - 1] + " " + lastParts.y;
-  var startLabel = MONTHS[dateParts(firstKey).m - 1] + " " + dateParts(firstKey).y;
-  subtitle.textContent = "$10,000 invested in " + startLabel +
-    ", dividends reinvested, in " + lastLabel + " dollars.";
-  asofEl.textContent = lastLabel;
 
   function dateParts(key) {
     var p = key.split("-");
@@ -251,27 +250,52 @@
     });
   }
 
-  buttons.forEach(function (btn) {
-    btn.addEventListener("click", function () {
-      var next = btn.getAttribute("data-scale");
-      if (next === state.scale) return;
-      state.scale = next;
-      buttons.forEach(function (b) { b.setAttribute("aria-pressed", String(b === btn)); });
-      draw();
-    });
-  });
+  function start() {
+    firstKey = DATA[0][0];
+    lastKey = DATA[DATA.length - 1][0];
+    var lastParts = dateParts(lastKey);
+    lastLabel = MONTHS[lastParts.m - 1] + " " + lastParts.y;
+    startLabel = MONTHS[dateParts(firstKey).m - 1] + " " + dateParts(firstKey).y;
+    subtitle.textContent = "$10,000 invested in " + startLabel +
+      ", dividends reinvested, in " + lastLabel + " dollars.";
+    asofEl.textContent = lastLabel;
 
-  draw();
-
-  if ("ResizeObserver" in window) {
-    var ro = new ResizeObserver(function () {
-      var w = wrap.clientWidth;
-      if (state.lastWidth && Math.abs(state.lastWidth - w) < 2) return;
-      state.lastWidth = w;
-      draw();
+    buttons.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var next = btn.getAttribute("data-scale");
+        if (next === state.scale) return;
+        state.scale = next;
+        buttons.forEach(function (b) { b.setAttribute("aria-pressed", String(b === btn)); });
+        draw();
+      });
     });
-    ro.observe(wrap);
-  } else {
-    window.addEventListener("resize", draw);
+
+    draw();
+
+    if ("ResizeObserver" in window) {
+      var ro = new ResizeObserver(function () {
+        var w = wrap.clientWidth;
+        if (state.lastWidth && Math.abs(state.lastWidth - w) < 2) return;
+        state.lastWidth = w;
+        draw();
+      });
+      ro.observe(wrap);
+    } else {
+      window.addEventListener("resize", draw);
+    }
   }
+
+  fetch("data/sp500tr-real-monthly.csv")
+    .then(function (res) {
+      if (!res.ok) throw new Error(res.status);
+      return res.text();
+    })
+    .then(function (text) {
+      DATA = parseCsv(text);
+      if (!DATA.length) throw new Error("empty");
+      start();
+    })
+    .catch(function () {
+      wrap.innerHTML = '<p class="notes">Data failed to load. Run <code>python3 scripts/build_data.py</code> and reload.</p>';
+    });
 })();
