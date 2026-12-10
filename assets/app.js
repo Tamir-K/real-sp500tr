@@ -26,8 +26,8 @@
   var lastParts = dateParts(lastKey);
   var lastLabel = MONTHS[lastParts.m - 1] + " " + lastParts.y;
   var startLabel = MONTHS[dateParts(firstKey).m - 1] + " " + dateParts(firstKey).y;
-  subtitle.textContent = "The real, inflation-adjusted total return of the S&P 500 — what a $10,000 investment made in " +
-    startLabel + ", with dividends reinvested, is worth in " + lastLabel + " purchasing power.";
+  subtitle.textContent = "$10,000 invested in " + startLabel +
+    ", dividends reinvested, in " + lastLabel + " dollars.";
   asofEl.textContent = lastLabel;
 
   function dateParts(key) {
