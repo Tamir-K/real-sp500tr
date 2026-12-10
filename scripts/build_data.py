@@ -5,21 +5,17 @@ Sources:
   * Shiller monthly dataset (1871 .. mid-2024): price, CPI, real total-return price.
   * S&P 500 Total Return index (^SP500TR) + CPI-U (CPIAUCNS) from FRED for recent months.
 
-Requires Python 3 and xlrd (pip install xlrd). Needs network access.
+Requires the packages in requirements.txt (pandas, xlrd, requests). Needs network access.
 """
 
-import csv
 import io
 import json
-import os
 import sys
-import urllib.request
-from datetime import datetime, timezone
+from pathlib import Path
 
-try:
-    import xlrd
-except ImportError:  # pragma: no cover
-    sys.exit("error: xlrd is required (pip install xlrd)")
+import numpy as np
+import pandas as pd
+import requests
 
 SHILLER_URL = (
     "https://img1.wsimg.com/blobby/go/e5e77e0b-59d1-44d9-ab25-4763ac982e53/"
@@ -33,195 +29,139 @@ CPI_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=CPIAUCNS"
 CUTOVER = "2024-07"  # last month taken from Shiller; later months are spliced
 USER_AGENT = "Mozilla/5.0 (real-sp500tr build script)"
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.path.join(ROOT, "data")
-
-
-def fetch(url, user_agent=USER_AGENT):
-    req = urllib.request.Request(url, headers={"User-Agent": user_agent})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        return resp.read()
-
-
-def ym(date):
-    return "%04d-%02d" % (date.year, date.month)
+ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = ROOT / "data"
 
 
 def shiller_rows(payload):
-    """Yield (ym, price, cpi, real_tr_price) through CUTOVER, ascending."""
-    book = xlrd.open_workbook(file_contents=payload)
-    sheet = book.sheet_by_name("Data")
-    out = []
-    for r in range(sheet.nrows):
-        raw = sheet.cell_value(r, 0)
-        if not isinstance(raw, float):
-            continue
-        year = int(raw)
-        month = int(round((raw - year) * 100))
-        if not (1871 <= year <= 2100 and 1 <= month <= 12):
-            continue
-        key = "%04d-%02d" % (year, month)
-        if key > CUTOVER:
-            continue
-        price, div, cpi, real_tr = (sheet.cell_value(r, i) for i in (1, 2, 4, 9))
-        if not all(isinstance(v, float) for v in (price, cpi, real_tr)):
-            continue
-        out.append((key, price, div, cpi, real_tr))
-    if not out:
+    """Return price, dividend, CPI, and real total-return price through CUTOVER, indexed by month."""
+    df = pd.read_excel(
+        io.BytesIO(payload), sheet_name="Data", header=None, usecols=[0, 1, 2, 4, 9],
+        names=["date", "price", "div", "cpi", "real_tr"], engine="xlrd",
+    )
+    for col in df.columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["date", "price", "cpi", "real_tr"])
+    year = df["date"].astype(int)
+    month = ((df["date"] - year) * 100).round().astype(int)
+    df = df.assign(year=year, month=month, key=year.map("{:04d}".format) + "-" + month.map("{:02d}".format))
+    df = df[(df.year >= 1871) & (df.year <= 2100) & df.month.between(1, 12) & (df.key <= CUTOVER)]
+    if df.empty:
         sys.exit("error: no Shiller rows parsed")
-    return out
+    df.index = pd.PeriodIndex(df["key"], freq="M", name="date")
+    return df[["price", "div", "cpi", "real_tr"]].sort_index()
 
 
 def total_return_months(payload):
-    """Monthly close of ^SP500TR, grouped by YYYY-MM; last value in each month."""
-    data = json.loads(payload)
-    result = data["chart"]["result"][0]
-    timestamps = result["timestamp"]
-    quote = result["indicators"]["quote"][0]["close"]
-    adj = result["indicators"].get("adjclose", [{}])[0].get("adjclose")
-    out = {}
-    for i, ts in enumerate(timestamps):
-        value = adj[i] if adj else quote[i]
-        if value is None:
-            continue
-        key = ym(datetime.fromtimestamp(ts, tz=timezone.utc))
-        out[key] = float(value)
-    return out
+    """Monthly close of ^SP500TR as a month-indexed Series."""
+    result = json.loads(payload)["chart"]["result"][0]
+    values = (result["indicators"].get("adjclose") or result["indicators"]["quote"])[0]
+    values = values.get("adjclose") or values["close"]
+    series = pd.Series(
+        values,
+        index=pd.to_datetime(result["timestamp"], unit="s", utc=True).tz_localize(None),
+    )
+    series = series.dropna()
+    return series.groupby(series.index.to_period("M")).last()
 
 
 def cpi_months(payload):
-    out = {}
-    for row in csv.DictReader(io.StringIO(payload.decode("utf-8"))):
-        try:
-            out[row["observation_date"][:7]] = float(row["CPIAUCNS"])
-        except (KeyError, ValueError):
-            continue
-    return out
+    """CPI-U as a month-indexed Series."""
+    series = pd.read_csv(
+        io.BytesIO(payload), index_col="observation_date", parse_dates=True, na_values="."
+    )["CPIAUCNS"].dropna()
+    series.index = series.index.to_period("M")
+    return series
 
 
-def month_index(key):
-    year, month = (int(x) for x in key.split("-"))
-    return year * 12 + (month - 1)
-
-
-def month_key(index):
-    return "%04d-%02d" % (index // 12, index % 12 + 1)
-
-
-def fill_cpi(cpi, start, end):
-    """CPI-U by month from start to end, interpolating months FRED never published."""
-    out = {}
-    known = sorted(k for k in cpi if start <= k <= end)
-    for k in known:
-        out[k] = cpi[k]
-    for i in range(month_index(start), month_index(end) + 1):
-        key = month_key(i)
-        if key in out:
-            continue
-        lo = next((j for j in range(i - 1, month_index(start) - 1, -1)
-                   if month_key(j) in out), None)
-        hi = next((j for j in range(i + 1, month_index(end) + 1)
-                   if month_key(j) in out), None)
-        if lo is None or hi is None:
-            if lo is not None:
-                out[key] = out[month_key(lo)]
-            elif hi is not None:
-                out[key] = out[month_key(hi)]
-            else:
-                sys.exit("error: no CPI-U data near %s" % key)
-        else:
-            # geometric interpolation between the surrounding months
-            span = hi - lo
-            frac = (i - lo) / span
-            out[key] = out[month_key(lo)] * (out[month_key(hi)] / out[month_key(lo)]) ** frac
-    return out
-
-
-def main():
-    print("fetching sources ...")
-    shiller = shiller_rows(fetch(SHILLER_URL))
-    tr = total_return_months(fetch(TR_URL))
-    cpi_fred = cpi_months(fetch(CPI_URL, user_agent="curl/8.5.0"))
-
-    rows = []
-    cpi0 = shiller[0][3]
-    real0 = shiller[0][4]
-    for key, _price, _div, cpi, real_tr in shiller:
-        real = real_tr / real0
-        nominal = real * cpi / cpi0
-        rows.append((key, nominal, real, cpi))
-
-    # Splice later months from the official total-return index + FRED CPI-U.
-    anchor_key, _p, _d, anchor_cpi, anchor_real_tr = shiller[-1]
-    if anchor_key not in tr:
-        sys.exit("error: no ^SP500TR value for splice month %s" % anchor_key)
-
-    end_key = max(k for k in cpi_fred if k in tr)
-    cpi = fill_cpi(cpi_fred, month_key(month_index(anchor_key) + 1), end_key)
-    real = anchor_real_tr / real0
-    prev_tr = tr[anchor_key]
-    prev_cpi = anchor_cpi
-    for i in range(month_index(anchor_key) + 1, month_index(end_key) + 1):
-        key = month_key(i)
-        if key not in tr:
-            sys.exit("error: ^SP500TR has no value for %s" % key)
-        cpi_t = cpi[key]
-        real *= (tr[key] / prev_tr) * (prev_cpi / cpi_t)
-        nominal = real * cpi_t / cpi0
-        rows.append((key, nominal, real, cpi_t))
-        prev_tr, prev_cpi = tr[key], cpi_t
-
-    if len(rows) < 1800:
-        sys.exit("error: unexpected row count %d" % len(rows))
-
-    os.makedirs(DATA_DIR, exist_ok=True)
-    csv_path = os.path.join(DATA_DIR, "sp500tr-real-monthly.csv")
-    with open(csv_path, "w", newline="") as fh:
-        writer = csv.writer(fh)
-        writer.writerow(["date", "nominal_tr", "real_tr", "cpi"])
-        for key, nominal, real, cpi in rows:
-            writer.writerow([key, "%.6f" % nominal, "%.6f" % real, "%.3f" % cpi])
-
-    # Sanity checks
-    first, last = rows[0], rows[-1]
-    years = iso_span_years(first[0], last[0])
-    cagr = last[2] ** (1 / years) - 1
-    ret_1990 = last[2] / next(r[2] for r in rows if r[0] == "1990-01") - 1
-    print("rows:", len(rows))
-    print("first:", first[0], "last:", last[0])
-    print("real multiple:", round(last[2], 3), " x $10,000 = $%s" % f"{last[2] * 10000:,.0f}")
-    print("real CAGR: %.3f%%" % (cagr * 100))
-    print("real total return 1990-01 -> %s: %.1f%%" % (last[0], ret_1990 * 100))
-    check_1990(shiller, rows)
-    print("wrote", csv_path)
-
-
-def check_1990(shiller, rows):
+def check_1990(shiller, out):
     """Independent cross-check: rebuild real total return from price + dividends."""
-    sub = [r for r in shiller if r[0] >= "1990-01"]
-    start = sub[0]
-    cumulative = 1.0
-    prev_key, prev_price, prev_cpi = start[0], start[1], start[3]
-    for key, price, div, cpi, _j in sub[1:]:
-        if not isinstance(div, float):
-            break
-        cumulative *= (price + div / 12) / prev_price * (prev_cpi / cpi)
-        prev_key, prev_price, prev_cpi = key, price, cpi
-    series = {r[0]: r[2] for r in rows}
-    if prev_key not in series:
-        sys.exit("error: checkpoint month %s missing from series" % prev_key)
-    observed = series[prev_key] / series[start[0]]
+    sub = shiller.loc["1990-01":]
+    gaps = sub.index[sub["div"].isna()]
+    if len(gaps):
+        sub = sub.loc[:gaps[0]].iloc[:-1]
+    factors = (sub["price"] + sub["div"] / 12) / sub["price"].shift(1) * sub["cpi"].shift(1) / sub["cpi"]
+    cumulative = factors.prod()
+    end = sub.index[-1]
+    if end not in out.index:
+        sys.exit("error: checkpoint month %s missing from series" % end)
+    observed = out.at[end, "real_tr"] / out.at["1990-01", "real_tr"]
     error = observed / cumulative - 1
     print("checkpoint 1990-01 -> %s: price+dividend %.3fx vs series %.3fx (diff %.4f%%)"
-          % (prev_key, cumulative, observed, error * 100))
+          % (end, cumulative, observed, error * 100))
     if abs(error) > 0.02:
         sys.exit("error: 1990 checkpoint differs by more than 2%%")
 
 
-def iso_span_years(start, end):
-    sy, sm = (int(x) for x in start.split("-"))
-    ey, em = (int(x) for x in end.split("-"))
-    return (ey - sy) + (em - sm) / 12
+def main():
+    print("fetching sources ...")
+    resp = requests.get(SHILLER_URL, headers={"User-Agent": USER_AGENT}, timeout=120)
+    resp.raise_for_status()
+    shiller = shiller_rows(resp.content)
+
+    resp = requests.get(TR_URL, headers={"User-Agent": USER_AGENT}, timeout=120)
+    resp.raise_for_status()
+    tr = total_return_months(resp.content)
+
+    resp = requests.get(CPI_URL, headers={"User-Agent": USER_AGENT}, timeout=120)
+    resp.raise_for_status()
+    cpi_fred = cpi_months(resp.content)
+
+    cpi0, real0 = shiller["cpi"].iat[0], shiller["real_tr"].iat[0]
+    out = pd.DataFrame({
+        "nominal_tr": shiller["real_tr"] / real0 * shiller["cpi"] / cpi0,
+        "real_tr": shiller["real_tr"] / real0,
+        "cpi": shiller["cpi"],
+    })
+
+    # Splice later months from the official total-return index + FRED CPI-U.
+    anchor = shiller.index[-1]
+    if anchor not in tr.index:
+        sys.exit("error: no ^SP500TR value for splice month %s" % anchor)
+
+    end = cpi_fred.index.intersection(tr.index).max()
+    months = pd.period_range(anchor, end, freq="M")
+    tr = tr.reindex(months)
+    if tr.isna().any():
+        sys.exit("error: ^SP500TR has no value for %s" % tr[tr.isna()].index[0])
+
+    cpi = cpi_fred.reindex(pd.period_range(anchor + 1, end, freq="M"))
+    if cpi.notna().sum() == 0:
+        sys.exit("error: no CPI-U data from %s to %s" % (anchor + 1, end))
+    cpi = np.exp(np.log(cpi).interpolate().bfill().ffill())
+    cpi.loc[anchor] = shiller["cpi"].iloc[-1]
+    cpi = cpi.reindex(months)
+
+    factors = (tr / tr.shift(1) * cpi.shift(1) / cpi).iloc[1:]
+    real = shiller["real_tr"].iloc[-1] / real0 * factors.cumprod()
+    out = pd.concat([out, pd.DataFrame({
+        "nominal_tr": real * cpi.loc[real.index] / cpi0,
+        "real_tr": real,
+        "cpi": cpi.loc[real.index],
+    })])
+
+    if len(out) < 1800:
+        sys.exit("error: unexpected row count %d" % len(out))
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    csv_path = DATA_DIR / "sp500tr-real-monthly.csv"
+    text = out.assign(cpi=out["cpi"].map("{:.3f}".format))
+    text.index.name = "date"
+    text.to_csv(csv_path, float_format="%.6f", lineterminator="\r\n")
+
+    # Sanity checks
+    last = out.index[-1]
+    years = (len(out) - 1) / 12
+    cagr = out["real_tr"].iloc[-1] ** (1 / years) - 1
+    ret_1990 = out["real_tr"].iloc[-1] / out["real_tr"].loc["1990-01"] - 1
+    print("rows:", len(out))
+    print("first:", out.index[0], "last:", last)
+    print("real multiple:", round(out["real_tr"].iloc[-1], 3),
+          " x $10,000 = $%s" % f"{out['real_tr'].iloc[-1] * 10000:,.0f}")
+    print("real CAGR: %.3f%%" % (cagr * 100))
+    print("real total return 1990-01 -> %s: %.1f%%" % (last, ret_1990 * 100))
+    check_1990(shiller, out)
+    print("wrote", csv_path)
 
 
 if __name__ == "__main__":
